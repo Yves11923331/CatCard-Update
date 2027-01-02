@@ -1,0 +1,57 @@
+name: sync-latest-apk
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sync latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/Yves11923331/CatCard/releases/latest > release.json
+          VER=$(python3 -c "import json;print(json.load(open('release.json')).get('tag_name','').lstrip('v'))")
+          URL=$(python3 -c "import json;print(json.load(open('release.json')).get('html_url',''))")
+          ASSET=$(python3 -c "import json;d=json.load(open('release.json'));print(next((a['browser_download_url'] for a in d.get('assets',[]) if a.get('name','').endswith('.apk')),''))")
+          if [ -z "$VER" ] || [ -z "$ASSET" ]; then echo "no apk asset in latest release"; exit 0; fi
+          echo "latest release: $VER"
+          CUR=$(python3 -c "import json;print(json.load(open('app-version.json')).get('version',''))")
+          if [ -n "$CUR" ]; then
+            LATEST=$(printf '%s\n%s\n' "$CUR" "$VER" | sort -V | tail -n1)
+            if [ "$LATEST" != "$VER" ] || [ "$VER" = "$CUR" ]; then
+              echo "current $CUR is not older than release $VER; skip"
+              exit 0
+            fi
+          fi
+          curl -fsSL --retry 3 -o catcard-latest.apk "$ASSET"
+          SHA=$(sha256sum catcard-latest.apk | cut -d' ' -f1)
+          python3 - "$VER" "$URL" "$SHA" <<'PY'
+          import json, sys
+          ver, url, sha = sys.argv[1:4]
+          obj = {
+            "version": ver,
+            "apk": "https://yves11923331.github.io/CatCard-Update/catcard-latest.apk",
+            "sha256": sha,
+            "url": url,
+          }
+          open('app-version.json', 'w', encoding='utf-8').write(json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+          PY
+          rm -f release.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .nojekyll app-version.json catcard-latest.apk
+          if git diff --cached --quiet; then echo "already up to date"; exit 0; fi
+          git checkout --orphan latest
+          git add -A
+          git commit -m "更新到 v${VER}"
+          git branch -M main
+          git push --force origin main
